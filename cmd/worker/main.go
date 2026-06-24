@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -36,6 +38,7 @@ type workerConfig struct {
 	ThumbMaxDim    int
 	FaceCropMaxDim int
 	JPEGQuality    int
+	IngestDir      string
 }
 
 type remoteWorker struct {
@@ -80,6 +83,21 @@ type jobFailure struct {
 	Error string `json:"error"`
 }
 
+type ingestResponse struct {
+	Success       bool   `json:"success"`
+	SourceImageID string `json:"sourceImageId"`
+	FaceCount     int    `json:"faceCount"`
+	Duplicate     bool   `json:"duplicate"`
+}
+
+type localIngestFile struct {
+	Path         string
+	RelativePath string
+	Filename     string
+	ContentHash  string
+	BatchPath    string
+}
+
 func main() {
 	_ = godotenv.Load()
 	cfg, err := loadConfig()
@@ -122,6 +140,12 @@ func (w *remoteWorker) start(ctx context.Context) error {
 }
 
 func (w *remoteWorker) runOnce(ctx context.Context) error {
+	if w.cfg.IngestDir != "" {
+		if err := w.processLocalIngest(ctx); err != nil {
+			w.logger.Error("local ingest cycle failed", "error", err)
+		}
+	}
+
 	jobs, err := w.claimJobs(ctx)
 	if err != nil {
 		return err
@@ -220,6 +244,155 @@ func (w *remoteWorker) runOnce(ctx context.Context) error {
 	return nil
 }
 
+func (w *remoteWorker) processLocalIngest(ctx context.Context) error {
+	incomingDir := filepath.Join(w.cfg.IngestDir, "incoming")
+	doneDir := filepath.Join(w.cfg.IngestDir, "done")
+	failedDir := filepath.Join(w.cfg.IngestDir, "failed")
+
+	if err := os.MkdirAll(incomingDir, 0755); err != nil {
+		return fmt.Errorf("create incoming dir: %w", err)
+	}
+	if err := os.MkdirAll(doneDir, 0755); err != nil {
+		return fmt.Errorf("create done dir: %w", err)
+	}
+	if err := os.MkdirAll(failedDir, 0755); err != nil {
+		return fmt.Errorf("create failed dir: %w", err)
+	}
+
+	files, err := w.scanIngestFiles(incomingDir)
+	if err != nil {
+		return err
+	}
+	if len(files) == 0 {
+		return nil
+	}
+
+	batchDir, err := os.MkdirTemp(w.cfg.TempDir, "face-ingest-*")
+	if err != nil {
+		return fmt.Errorf("create ingest temp dir: %w", err)
+	}
+	defer os.RemoveAll(batchDir)
+
+	hashToFile := map[string]*localIngestFile{}
+	for i := range files {
+		file := &files[i]
+		file.BatchPath = filepath.Join(batchDir, file.ContentHash+strings.ToLower(filepath.Ext(file.Path)))
+		if err := copyFile(file.Path, file.BatchPath); err != nil {
+			w.logger.Error("failed to stage ingest file", "path", file.Path, "error", err)
+			_ = moveIngestFile(file.Path, incomingDir, failedDir)
+			continue
+		}
+		hashToFile[file.ContentHash] = file
+	}
+	if len(hashToFile) == 0 {
+		return nil
+	}
+
+	manifest, err := extractor.Run(w.cfg.ExtractorCmd, batchDir)
+	if err != nil {
+		for _, file := range hashToFile {
+			_ = moveIngestFile(file.Path, incomingDir, failedDir)
+		}
+		return fmt.Errorf("extract local ingest batch: %w", err)
+	}
+
+	seen := map[string]struct{}{}
+	successes := 0
+	failures := 0
+	for _, image := range manifest.Images {
+		hash := strings.TrimSuffix(filepath.Base(image.Source), filepath.Ext(image.Source))
+		file, ok := hashToFile[hash]
+		if !ok {
+			w.logger.Warn("extractor returned unknown ingest source", "source", image.Source)
+			continue
+		}
+		seen[hash] = struct{}{}
+
+		if image.Status == "failed" {
+			failures++
+			_ = moveIngestFile(file.Path, incomingDir, failedDir)
+			continue
+		}
+
+		derivativeFiles, err := derivatives.Generate(file.Path, image, filepath.Join(batchDir, "derivatives"), derivatives.Config{
+			DisplayMaxDim:  w.cfg.DisplayMaxDim,
+			ThumbMaxDim:    w.cfg.ThumbMaxDim,
+			FaceCropMaxDim: w.cfg.FaceCropMaxDim,
+			JPEGQuality:    w.cfg.JPEGQuality,
+		})
+		if err != nil {
+			failures++
+			_ = moveIngestFile(file.Path, incomingDir, failedDir)
+			continue
+		}
+
+		oneImageManifest := extractor.Manifest{
+			SchemaVersion: 1,
+			ImageCount:    1,
+			OKCount:       1,
+			FailedCount:   0,
+			TotalFaces:    image.FaceCount,
+			Images:        []extractor.ImageRecord{image},
+		}
+		response, err := w.submitIngestResult(ctx, oneImageManifest, derivativeFiles, *file)
+		if err != nil {
+			failures++
+			_ = moveIngestFile(file.Path, incomingDir, failedDir)
+			continue
+		}
+		if response.Duplicate {
+			w.logger.Info("local ingest duplicate skipped", "path", file.Path, "sourceImageId", response.SourceImageID)
+		}
+		successes++
+		_ = moveIngestFile(file.Path, incomingDir, doneDir)
+	}
+
+	for hash, file := range hashToFile {
+		if _, ok := seen[hash]; ok {
+			continue
+		}
+		failures++
+		_ = moveIngestFile(file.Path, incomingDir, failedDir)
+	}
+
+	w.logger.Info("processed local ingest batch", "files", len(hashToFile), "successes", successes, "failures", failures)
+	return nil
+}
+
+func (w *remoteWorker) scanIngestFiles(incomingDir string) ([]localIngestFile, error) {
+	files := []localIngestFile{}
+	err := filepath.WalkDir(incomingDir, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		if !isSupportedImage(path) {
+			return nil
+		}
+		if len(files) >= w.cfg.BatchSize {
+			return filepath.SkipAll
+		}
+		rel, err := filepath.Rel(incomingDir, path)
+		if err != nil {
+			return err
+		}
+		hash, err := hashFile(path)
+		if err != nil {
+			return err
+		}
+		files = append(files, localIngestFile{
+			Path:         path,
+			RelativePath: rel,
+			Filename:     filepath.Base(path),
+			ContentHash:  hash,
+		})
+		return nil
+	})
+	return files, err
+}
+
 func (w *remoteWorker) claimJobs(ctx context.Context) ([]workerJob, error) {
 	var response claimResponse
 	err := w.doJSON(ctx, http.MethodPost, "/api/worker/jobs/claim", claimRequest{
@@ -315,6 +488,64 @@ func (w *remoteWorker) submitJobResult(ctx context.Context, jobID string, manife
 	return nil
 }
 
+func (w *remoteWorker) submitIngestResult(ctx context.Context, manifest extractor.Manifest, files derivatives.Files, source localIngestFile) (*ingestResponse, error) {
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+
+	manifestData, err := json.Marshal(manifest)
+	if err != nil {
+		return nil, err
+	}
+	if err := writer.WriteField("manifest", string(manifestData)); err != nil {
+		return nil, err
+	}
+	if err := writer.WriteField("originalFilename", source.Filename); err != nil {
+		return nil, err
+	}
+	if err := writer.WriteField("relativePath", source.RelativePath); err != nil {
+		return nil, err
+	}
+	if err := writer.WriteField("contentHash", source.ContentHash); err != nil {
+		return nil, err
+	}
+	if err := addMultipartFile(writer, "displayImage", files.DisplayPath); err != nil {
+		return nil, err
+	}
+	if err := addMultipartFile(writer, "thumbnail", files.ThumbPath); err != nil {
+		return nil, err
+	}
+	for i, path := range files.CropPaths {
+		if err := addMultipartFile(writer, "faceCrop_"+strconv.Itoa(i), path); err != nil {
+			return nil, err
+		}
+	}
+	if err := writer.Close(); err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.url("/api/worker/ingest/result"), &body)
+	if err != nil {
+		return nil, err
+	}
+	w.authorize(req)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+
+	resp, err := w.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		data, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("submit ingest result failed: %s: %s", resp.Status, strings.TrimSpace(string(data)))
+	}
+	var result ingestResponse
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
 func (w *remoteWorker) submitFailures(ctx context.Context, failures []jobFailure) error {
 	return w.doJSON(ctx, http.MethodPost, "/api/worker/jobs/failures", submitFailuresRequest{Failures: failures}, nil)
 }
@@ -381,6 +612,7 @@ func loadConfig() (workerConfig, error) {
 		ThumbMaxDim:    parseIntEnv("WORKER_THUMB_MAX_DIM", 360),
 		FaceCropMaxDim: parseIntEnv("WORKER_FACE_CROP_MAX_DIM", 480),
 		JPEGQuality:    parseIntEnv("WORKER_JPEG_QUALITY", 82),
+		IngestDir:      os.Getenv("WORKER_INGEST_DIR"),
 	}
 	if cfg.BackendURL == "" {
 		return cfg, fmt.Errorf("BACKEND_URL is required")
@@ -410,6 +642,74 @@ func addMultipartFile(writer *multipart.Writer, field, path string) error {
 	}
 	_, err = io.Copy(part, file)
 	return err
+}
+
+func isSupportedImage(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff":
+		return true
+	default:
+		return false
+	}
+}
+
+func hashFile(path string) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+func copyFile(src, dest string) error {
+	if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
+		return err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(dest)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	_, err = io.Copy(out, in)
+	return err
+}
+
+func moveIngestFile(path, incomingDir, targetRoot string) error {
+	rel, err := filepath.Rel(incomingDir, path)
+	if err != nil {
+		return err
+	}
+	dest := filepath.Join(targetRoot, rel)
+	dest = uniqueDestination(dest)
+	if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
+		return err
+	}
+	return os.Rename(path, dest)
+}
+
+func uniqueDestination(path string) string {
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		return path
+	}
+	ext := filepath.Ext(path)
+	base := strings.TrimSuffix(path, ext)
+	for i := 1; ; i++ {
+		candidate := fmt.Sprintf("%s_%d%s", base, i, ext)
+		if _, err := os.Stat(candidate); os.IsNotExist(err) {
+			return candidate
+		}
+	}
 }
 
 func getenvDefault(key, fallback string) string {

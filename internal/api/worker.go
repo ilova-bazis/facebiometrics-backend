@@ -66,6 +66,13 @@ type batchResponse struct {
 	Results []batchItemResponse `json:"results"`
 }
 
+type workerIngestResponse struct {
+	Success       bool   `json:"success"`
+	SourceImageID string `json:"sourceImageId"`
+	FaceCount     int    `json:"faceCount"`
+	Duplicate     bool   `json:"duplicate"`
+}
+
 func (s *Server) registerWorkerRoutes(r chi.Router) {
 	r.Group(func(wr chi.Router) {
 		wr.Use(s.requireWorkerAuth)
@@ -74,7 +81,84 @@ func (s *Server) registerWorkerRoutes(r chi.Router) {
 		wr.Post("/worker/jobs/{jobId}/result", s.handleSubmitWorkerJobResult)
 		wr.Post("/worker/jobs/results", s.handleSubmitWorkerResults)
 		wr.Post("/worker/jobs/failures", s.handleSubmitWorkerFailures)
+		wr.Post("/worker/ingest/result", s.handleSubmitWorkerIngestResult)
 	})
+}
+
+func (s *Server) handleSubmitWorkerIngestResult(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseMultipartForm(100 << 20); err != nil {
+		s.respondError(w, http.StatusBadRequest, "invalid multipart form")
+		return
+	}
+
+	contentHash := strings.TrimSpace(r.FormValue("contentHash"))
+	if contentHash == "" {
+		s.respondError(w, http.StatusBadRequest, "missing contentHash")
+		return
+	}
+	filename := strings.TrimSpace(r.FormValue("originalFilename"))
+	if filename == "" {
+		s.respondError(w, http.StatusBadRequest, "missing originalFilename")
+		return
+	}
+
+	sourceStore := db.NewSourceImageStore(s.db)
+	existing, err := sourceStore.GetByContentHash(r.Context(), contentHash)
+	if err != nil {
+		s.logger.Error("failed to check content hash", "error", err)
+		s.respondError(w, http.StatusInternalServerError, "failed to check content hash")
+		return
+	}
+	if existing != nil {
+		s.respondJSON(w, http.StatusOK, workerIngestResponse{Success: true, SourceImageID: existing.ID, Duplicate: true})
+		return
+	}
+
+	manifestJSON := r.FormValue("manifest")
+	if manifestJSON == "" {
+		s.respondError(w, http.StatusBadRequest, "missing manifest")
+		return
+	}
+	manifest, err := extractor.ParseManifest([]byte(manifestJSON))
+	if err != nil {
+		s.respondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(manifest.Images) != 1 {
+		s.respondError(w, http.StatusBadRequest, "manifest must contain exactly one image")
+		return
+	}
+	if err := validateWorkerResultUpload(r, manifest.Images[0]); err != nil {
+		s.respondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	sourceID := db.GenerateID(db.PrefixSource)
+	assets, err := s.saveWorkerIngestAssets(r, sourceID)
+	if err != nil {
+		s.logger.Error("failed to save worker ingest assets", "error", err)
+		s.respondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	storedPath := ""
+	if assets.DisplayPath != nil {
+		storedPath = *assets.DisplayPath
+	}
+
+	err = ingest.NewService(s.db).ProcessDirect(r.Context(), ingest.DirectIngestInput{
+		SourceImageID:    sourceID,
+		OriginalFilename: filename,
+		StoredPath:       storedPath,
+		ContentHash:      contentHash,
+		Image:            manifest.Images[0],
+		Assets:           assets,
+	})
+	if err != nil {
+		s.respondError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+
+	s.respondJSON(w, http.StatusOK, workerIngestResponse{Success: true, SourceImageID: sourceID, FaceCount: manifest.Images[0].FaceCount})
 }
 
 func (s *Server) handleSubmitWorkerJobResult(w http.ResponseWriter, r *http.Request) {
@@ -188,6 +272,39 @@ func (s *Server) saveWorkerAssets(r *http.Request, job *db.ClaimedExtractionJob)
 	for i := 0; ; i++ {
 		field := "faceCrop_" + strconv.Itoa(i)
 		path, err := saveMultipartDerivative(r, store, field, media.CropDerivativePath(fmt.Sprintf("%s_%d", job.ID, i)))
+		if err == errMissingMultipartFile {
+			break
+		}
+		if err != nil {
+			return assets, err
+		}
+		if path != nil {
+			assets.CropPaths = append(assets.CropPaths, *path)
+		}
+	}
+
+	return assets, nil
+}
+
+func (s *Server) saveWorkerIngestAssets(r *http.Request, sourceID string) (ingest.JobAssets, error) {
+	store := media.NewStore(s.cfg.PhotosDir)
+	assets := ingest.JobAssets{}
+	basePath := media.SourceDerivativePath("source/worker-local/"+sourceID+".jpg", "")
+
+	if path, err := saveMultipartDerivative(r, store, "displayImage", media.SourceDerivativePath(basePath, "_display")); err != nil {
+		return assets, err
+	} else {
+		assets.DisplayPath = path
+	}
+	if path, err := saveMultipartDerivative(r, store, "thumbnail", media.SourceDerivativePath(basePath, "_thumb")); err != nil {
+		return assets, err
+	} else {
+		assets.ThumbnailPath = path
+	}
+
+	for i := 0; ; i++ {
+		field := "faceCrop_" + strconv.Itoa(i)
+		path, err := saveMultipartDerivative(r, store, field, media.CropDerivativePath(fmt.Sprintf("%s_%d", sourceID, i)))
 		if err == errMissingMultipartFile {
 			break
 		}

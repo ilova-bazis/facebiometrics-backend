@@ -87,18 +87,21 @@ type FaceDetection struct {
 
 // SourceImage represents an uploaded/processed source photo.
 type SourceImage struct {
-	ID               string     `json:"id"`
-	OriginalFilename string     `json:"originalFilename"`
-	StoredPath       string     `json:"storedPath"`
-	DisplayPath      *string    `json:"displayPath,omitempty"`
-	ThumbnailPath    *string    `json:"thumbnailPath,omitempty"`
-	Width            int        `json:"width"`
-	Height           int        `json:"height"`
-	CapturedAt       *time.Time `json:"capturedAt,omitempty"`
-	Location         string     `json:"location,omitempty"`
-	Camera           string     `json:"camera,omitempty"`
-	ProcessedAt      *time.Time `json:"processedAt,omitempty"`
-	CreatedAt        time.Time  `json:"createdAt"`
+	ID                string     `json:"id"`
+	OriginalFilename  string     `json:"originalFilename"`
+	StoredPath        string     `json:"storedPath"`
+	DisplayPath       *string    `json:"displayPath,omitempty"`
+	ThumbnailPath     *string    `json:"thumbnailPath,omitempty"`
+	ContentHash       *string    `json:"contentHash,omitempty"`
+	IngestSource      string     `json:"ingestSource"`
+	OriginalAvailable bool       `json:"originalAvailable"`
+	Width             int        `json:"width"`
+	Height            int        `json:"height"`
+	CapturedAt        *time.Time `json:"capturedAt,omitempty"`
+	Location          string     `json:"location,omitempty"`
+	Camera            string     `json:"camera,omitempty"`
+	ProcessedAt       *time.Time `json:"processedAt,omitempty"`
+	CreatedAt         time.Time  `json:"createdAt"`
 }
 
 // Embedding represents a face embedding vector.

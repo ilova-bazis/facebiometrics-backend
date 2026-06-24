@@ -44,11 +44,13 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	source := &domain.SourceImage{
-		ID:               sourceID,
-		OriginalFilename: header.Filename,
-		StoredPath:       storedPath,
-		Width:            0,
-		Height:           0,
+		ID:                sourceID,
+		OriginalFilename:  header.Filename,
+		StoredPath:        storedPath,
+		IngestSource:      "browser_upload",
+		OriginalAvailable: true,
+		Width:             0,
+		Height:            0,
 	}
 	if err := db.NewSourceImageStore(s.db).Create(r.Context(), source); err != nil {
 		s.logger.Error("failed to create source image", "error", err)
@@ -104,6 +106,11 @@ func (s *Server) serveSourceImageVariant(w http.ResponseWriter, r *http.Request,
 	case "display":
 		if img.DisplayPath != nil {
 			relPath = *img.DisplayPath
+		}
+	case "original":
+		if !img.OriginalAvailable {
+			s.respondError(w, http.StatusNotFound, "original image not available")
+			return
 		}
 	case "thumbnail":
 		if img.ThumbnailPath == nil {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgvector/pgvector-go"
 
@@ -23,6 +24,16 @@ type JobAssets struct {
 	DisplayPath   *string
 	ThumbnailPath *string
 	CropPaths     []string
+}
+
+// DirectIngestInput contains a worker-local ingestion result.
+type DirectIngestInput struct {
+	SourceImageID    string
+	OriginalFilename string
+	StoredPath       string
+	ContentHash      string
+	Image            extractor.ImageRecord
+	Assets           JobAssets
 }
 
 // NewService creates a new ingestion service.
@@ -61,6 +72,71 @@ func (s *Service) ProcessJob(ctx context.Context, jobID string, image extractor.
 		return err
 	}
 
+	if err := s.insertFaces(ctx, tx, job.SourceImageID, result, assets); err != nil {
+		return err
+	}
+
+	if err := db.NewExtractionJobStore(s.db).MarkProcessed(ctx, tx, jobID); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("failed to commit ingestion transaction: %w", err)
+	}
+	return nil
+}
+
+// ProcessDirect validates and persists a worker-local ingestion result without an extraction job.
+func (s *Service) ProcessDirect(ctx context.Context, input DirectIngestInput) error {
+	if input.SourceImageID == "" {
+		return fmt.Errorf("source image id is required")
+	}
+	if input.OriginalFilename == "" {
+		return fmt.Errorf("original filename is required")
+	}
+	if input.ContentHash == "" {
+		return fmt.Errorf("content hash is required")
+	}
+	if input.Assets.DisplayPath == nil || input.Assets.ThumbnailPath == nil {
+		return fmt.Errorf("display and thumbnail assets are required")
+	}
+	if input.Image.Status == "failed" {
+		return fmt.Errorf("extractor reported image failure: %s", input.Image.Error)
+	}
+
+	result, err := extractor.NormalizeImageRecord(input.Image, input.OriginalFilename)
+	if err != nil {
+		return err
+	}
+	if len(input.Assets.CropPaths) != len(result.Faces) {
+		return fmt.Errorf("crop asset count does not match detected face count")
+	}
+
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to begin direct ingestion transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO source_images (id, original_filename, stored_path, display_path, thumbnail_path, content_hash, ingest_source, original_available, width, height, processed_at, created_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, 'worker_local', FALSE, $7, $8, NOW(), NOW())`,
+		input.SourceImageID, input.OriginalFilename, input.StoredPath, input.Assets.DisplayPath, input.Assets.ThumbnailPath, input.ContentHash, result.ImageWidth, result.ImageHeight,
+	); err != nil {
+		return fmt.Errorf("failed to create direct ingest source image: %w", err)
+	}
+
+	if err := s.insertFaces(ctx, tx, input.SourceImageID, result, input.Assets); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("failed to commit direct ingestion transaction: %w", err)
+	}
+	return nil
+}
+
+func (s *Service) insertFaces(ctx context.Context, tx pgx.Tx, sourceImageID string, result *extractor.Result, assets JobAssets) error {
 	for i, face := range result.Faces {
 		faceID := db.GenerateID(db.PrefixFace)
 		embID := db.GenerateID(db.PrefixEmbedding)
@@ -82,7 +158,7 @@ func (s *Service) ProcessJob(ctx context.Context, jobID string, image extractor.
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO face_detections (id, source_image_id, bounding_box, image_width, image_height, confidence, quality_score, pose, status, crop_path, created_at, updated_at)
 			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), NOW())`,
-			faceID, job.SourceImageID, bb, result.ImageWidth, result.ImageHeight, face.Confidence,
+			faceID, sourceImageID, bb, result.ImageWidth, result.ImageHeight, face.Confidence,
 			face.QualityScore, face.Pose, string(domain.FaceStatusUnreviewed), cropPath,
 		); err != nil {
 			return fmt.Errorf("failed to insert face detection: %w", err)
@@ -98,14 +174,6 @@ func (s *Service) ProcessJob(ctx context.Context, jobID string, image extractor.
 		); err != nil {
 			return fmt.Errorf("failed to insert embedding: %w", err)
 		}
-	}
-
-	if err := db.NewExtractionJobStore(s.db).MarkProcessed(ctx, tx, jobID); err != nil {
-		return err
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("failed to commit ingestion transaction: %w", err)
 	}
 	return nil
 }
