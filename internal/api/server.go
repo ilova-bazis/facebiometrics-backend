@@ -63,6 +63,10 @@ func (s *Server) routes() {
 	})
 
 	s.router.Route("/api", func(r chi.Router) {
+		r.Get("/health", func(w http.ResponseWriter, r *http.Request) {
+			s.respondJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		})
+
 		r.Route("/auth", func(ar chi.Router) {
 			ar.Post("/login", s.handleLogin)
 		})
