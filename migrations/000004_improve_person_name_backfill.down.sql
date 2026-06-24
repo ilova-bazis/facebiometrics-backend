@@ -1,0 +1,2 @@
+-- No-op: this migration improves a best-effort data backfill and cannot be
+-- safely reversed without losing user edits made after migration.

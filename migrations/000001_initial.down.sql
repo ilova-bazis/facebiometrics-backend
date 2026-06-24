@@ -1,0 +1,9 @@
+DROP TABLE IF EXISTS system_config;
+DROP TABLE IF EXISTS reference_faces;
+DROP TABLE IF EXISTS decisions;
+DROP TABLE IF EXISTS embeddings;
+DROP TABLE IF EXISTS face_detections;
+DROP TABLE IF EXISTS source_images;
+DROP TABLE IF EXISTS people;
+DROP TABLE IF EXISTS sessions;
+DROP TABLE IF EXISTS users;
